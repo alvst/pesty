@@ -33,11 +33,11 @@ final class QuickLookService: NSObject, @preconcurrency QLPreviewPanelDataSource
 
     var isVisible: Bool { QLPreviewPanel.shared()?.isVisible ?? false }
 
-    func dismiss() {
+    func dismiss(notifyFocusOwner: Bool = true) {
         guard let panel = QLPreviewPanel.shared(), panel.isVisible else { return }
         qlLog.debug("dismiss()")
         panel.orderOut(nil)
-        panelDidClose()
+        panelDidClose(notifyFocusOwner: notifyFocusOwner)
     }
 
     func toggle(items: [ClipItem], selectedID: UUID?) {
@@ -164,7 +164,7 @@ final class QuickLookService: NSObject, @preconcurrency QLPreviewPanelDataSource
 
     private static let screenMargin: CGFloat = 24
 
-    private func panelDidClose() {
+    private func panelDidClose(notifyFocusOwner: Bool = true) {
         guard !previewItems.isEmpty else { return }
         qlLog.debug("panel closed")
         indexObservation = nil
@@ -172,7 +172,7 @@ final class QuickLookService: NSObject, @preconcurrency QLPreviewPanelDataSource
         startIndexByClipID = [:]
         orderedStartIndexes = []
         try? FileManager.default.removeItem(at: temporaryDirectory)
-        onPanelDidClose?()
+        if notifyFocusOwner { onPanelDidClose?() }
     }
 
     private func clipID(forPreviewIndex index: Int) -> UUID? {

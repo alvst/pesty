@@ -5,6 +5,7 @@ import Carbon.HIToolbox
 import os.log
 
 private let dragLog = Logger(subsystem: "com.alvst.pesty", category: "PinboardDrag")
+private let focusLog = Logger(subsystem: "com.alvst.pesty", category: "PasteBarFocus")
 
 private final class SettingsWindow: NSWindow {
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
@@ -103,17 +104,6 @@ enum QuickPasteShortcut {
     }
 }
 
-enum CommandTabShortcut {
-    nonisolated static func matches(
-        keyCode: Int,
-        modifiers: NSEvent.ModifierFlags
-    ) -> Bool {
-        guard keyCode == kVK_Tab else { return false }
-        let flags = PinboardJump.normalized(modifiers)
-        return flags == [.command] || flags == [.command, .shift]
-    }
-}
-
 enum AppLaunchPresentationPolicy {
     /// A cold start should introduce the Paste Bar once, on the first-ever
     /// launch. Later background/login starts stay unobtrusive; an intentional
@@ -145,6 +135,7 @@ final class AppController: NSObject, NSApplicationDelegate {
     private var outsideClickMonitor: Any?
     private var dragOutTimer: Timer?
     private var isReopenPresentationPending = false
+    private var barPresentationGeneration: UInt64 = 0
     private var editorFocusRestore: EditorFocusRestore?
     private let copyToast = CopyToastController()
     private let barHeightGhost = BarHeightGhostController()
@@ -281,13 +272,12 @@ final class AppController: NSObject, NSApplicationDelegate {
                 finishEditorFocusRestore(after: 0.1)
                 return
             }
-            // Command-Tab is handled by macOS's app switcher before Pesty's
-            // local key monitor can reliably observe it. The selected app's
-            // activation is the dependable dismissal signal for the
-            // non-activating bar. Keep it up while the editor deliberately
-            // yields focus to restore the original app.
+            // The workspace notification can arrive while AppKit still
+            // considers Pesty active. Let the incoming app take focus without
+            // asking macOS to reactivate the bar's original paste target.
             if barController?.isPresented == true, !suppressAutoHide {
-                hideBar()
+                focusLog.debug("Dismissing bar for app activation (pid \(app.processIdentifier))")
+                hideBar(restorePreviousAppFocus: false)
             }
         }
     }
@@ -632,6 +622,7 @@ final class AppController: NSObject, NSApplicationDelegate {
     }
 
     func showBar(source requestedSource: BarSource? = nil) {
+        barPresentationGeneration &+= 1
         let front = NSWorkspace.shared.frontmostApplication
         if let front, front.bundleIdentifier != Bundle.main.bundleIdentifier {
             previousApp = front
@@ -673,17 +664,21 @@ final class AppController: NSObject, NSApplicationDelegate {
             settings.orderFrontRegardless()
         }
         startKeyMonitor()
+        focusLog.debug("Presented bar over app (pid \(front?.processIdentifier ?? 0))")
     }
 
-    func hideBar(immediately: Bool = false, keepingSettingsVisible: Bool = false) {
+    func hideBar(immediately: Bool = false, keepingSettingsVisible: Bool = false,
+                 restorePreviousAppFocus: Bool = true) {
+        barPresentationGeneration &+= 1
         stopKeyMonitor()
         barController?.resignSearch()
         store.barInputMode = .cards
         store.inlinePreviewVisible = false
         inlinePreviewController?.hide()
         // Quick Look is a companion surface to the bar; it never outlives it.
-        QuickLookService.shared.dismiss()
+        QuickLookService.shared.dismiss(notifyFocusOwner: false)
         barController?.hide(immediately: immediately)
+        guard restorePreviousAppFocus else { return }
         // The panel can be key while Settings is still on screen. An explicit
         // bar dismissal should return focus to that window instead of putting
         // the previous application's windows in front of the whole app.
@@ -705,7 +700,8 @@ final class AppController: NSObject, NSApplicationDelegate {
     /// from a window the user just clicked would make it unusable.
     @discardableResult
     private func yieldActivationToPreviousApp() -> Bool {
-        guard NSApp.isActive else { return false }
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier ==
+                NSRunningApplication.current.processIdentifier else { return false }
         if let key = NSApp.keyWindow, key !== barController?.window, !(key is QLPreviewPanel) {
             return false
         }
@@ -1276,15 +1272,20 @@ final class AppController: NSObject, NSApplicationDelegate {
     private func quickLookDidClose() {
         // When Edit dismisses Quick Look, the editor owns focus restoration;
         // the panel's ordinary handoff would race the new modal window.
-        guard NSApp.isActive, !isEditorOpen else { return }
+        guard !isEditorOpen else { return }
+        let wasSuppressingAutoHide = suppressAutoHide
         suppressAutoHide = true
-        yieldActivationToPreviousApp()
+        guard yieldActivationToPreviousApp() else {
+            suppressAutoHide = wasSuppressingAutoHide
+            return
+        }
+        let generation = barPresentationGeneration
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
             guard let self else { return }
-            if barController?.isPresented == true {
+            if barPresentationGeneration == generation, barController?.isPresented == true {
                 barController?.bringToFront()
             }
-            suppressAutoHide = false
+            suppressAutoHide = wasSuppressingAutoHide
         }
     }
 
@@ -1785,18 +1786,6 @@ final class AppController: NSObject, NSApplicationDelegate {
             return event
         }
 
-        // The non-activating bar can receive Command-Tab while Quick Look is
-        // key, or while AppKit reports a different owning window for the
-        // event. The key monitor is only installed while the bar is shown, so
-        // handle this global bar dismissal before those window-specific paths.
-        if CommandTabShortcut.matches(
-            keyCode: Int(event.keyCode),
-            modifiers: event.modifierFlags
-        ) {
-            forwardCommandTab(event)
-            return nil
-        }
-
         // While Quick Look is key its native arrows/Space/Esc run untouched,
         // but clipboard shortcuts still belong to the bar's selection — the
         // panel's own responder chain has no idea what "Copy" means here.
@@ -1996,12 +1985,6 @@ final class AppController: NSObject, NSApplicationDelegate {
             return nil
         }
         return event
-    }
-
-    private func forwardCommandTab(_ event: NSEvent) {
-        let commandTabEvent = event.cgEvent
-        hideBar(immediately: true)
-        commandTabEvent?.post(tap: .cghidEventTap)
     }
 
     /// `extending` is ⇧-arrow. The Paste Stack keeps its own single-selection
